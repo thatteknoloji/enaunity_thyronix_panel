@@ -29,3 +29,7 @@ Product attributes are key/value pass-through data, so the API filters sensitive
 ## Live boundary
 
 No ENA live app, production database, index, Nginx, Cloudflare, credential store or deployment was changed or queried. Before live use, separately approve the exact release base, isolated staging deployment path/port, key provisioning, additive migration, bounded index backfill/maintenance window, and rollout/rollback. Rate and concurrency limits currently live in one process; a multi-worker deployment must add shared ingress limits or prove a single-worker deployment before source exposure. Source stock/price/VAT semantics, shared-stock reservation and commercial media rights remain unverified, so sale eligibility stays blocked.
+
+## Isolated build unblock
+
+The first isolated build found `src/app/admin/page-factory/data/import/page.tsx` was a zero-byte file at the reviewed upstream base; this was independent of the shared catalog patch. The route now renders the existing `DataUniverseImportAdmin` component. The next build exposed another zero-byte route already linked from the product import tabs, so `/admin/products/import/history` now renders a bounded view over the existing admin-only import-jobs endpoint. No API behavior or import processing was disabled. The full local build completed with an ephemeral in-process JWT test secret and the synthetic fixture DB. It emitted an existing Prisma Edge Runtime `setImmediate` warning; this is unrelated to the shared catalog routes and should be addressed separately before any release.
