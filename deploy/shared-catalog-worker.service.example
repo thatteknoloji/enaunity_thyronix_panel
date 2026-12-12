@@ -1,0 +1,41 @@
+[Unit]
+Description=ENA Shared Catalog read-only worker for STOKSUZX
+After=network.target
+ConditionPathExists=/etc/ena-shared-catalog/worker.env
+
+[Service]
+Type=simple
+User=ena-catalog-ro
+Group=ena-catalog-ro
+WorkingDirectory=/opt/enaunity/current
+EnvironmentFile=/etc/ena-shared-catalog/worker.env
+Environment=STOKSUZX_CATALOG_BIND_HOST=127.0.0.1
+Environment=STOKSUZX_CATALOG_PORT=14691
+ExecStart=/usr/bin/node /opt/enaunity/current/dist/shared-catalog-worker/scripts/shared-catalog-worker.js
+Restart=on-failure
+RestartSec=3
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectHome=true
+ProtectSystem=strict
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+LockPersonality=true
+RestrictSUIDSGID=true
+RestrictRealtime=true
+SystemCallArchitectures=native
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+IPAddressDeny=any
+IPAddressAllow=localhost
+MemoryMax=256M
+CPUQuota=20%
+TasksMax=32
+LimitNOFILE=256
+ReadOnlyPaths=/srv/ena/catalog/production.sqlite /srv/ena/catalog/production.sqlite-wal /srv/ena/catalog/production.sqlite-shm
+InaccessiblePaths=/root /home /var/run/docker.sock
+
+[Install]
+WantedBy=multi-user.target
