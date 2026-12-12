@@ -177,6 +177,10 @@ model Product {
   digitalAccessGrants DigitalAccessGrant[]
   digitalLicensePoolItems DigitalLicensePoolItem[]
   feedLink                ProductFeedLink?
+
+  @@index([updatedAt, id])
+  @@index([category, updatedAt, id])
+  @@index([subcategory, updatedAt, id])
 }
 
 model VariantGroup {
@@ -256,6 +260,17 @@ model Variant {
   createdAt  DateTime @default(now())
   updatedAt  DateTime @updatedAt
   feedVariantLink ProductFeedVariantLink?
+
+  @@index([productId, updatedAt, id])
+}
+
+/// Tracks the bounded FTS search projection separately from source products.
+/// It contains no product/customer data and never makes the projection authoritative.
+model SharedCatalogIndexState {
+  id        String   @id
+  lastRowId Int      @default(0)
+  completed Boolean  @default(false)
+  updatedAt DateTime @updatedAt
 }
 
 model Category {
