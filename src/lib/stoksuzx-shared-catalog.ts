@@ -1,13 +1,68 @@
 import { createHash, createHmac, timingSafeEqual } from "node:crypto";
-import { Prisma } from "@prisma/client";
-import { prisma } from "@/lib/db";
+import { DatabaseSync } from "node:sqlite";
+import { realpathSync, statSync } from "node:fs";
+import { isAbsolute } from "node:path";
 
 const MAX_PAGE_SIZE = 50;
 const MAX_QUERY_LENGTH = 120;
 const MAX_QUERY_TOKENS = 6;
 const CURSOR_TTL_MS = 24 * 60 * 60 * 1000;
 
-type CursorPayload = { v: 1; kind: "products" | "variants"; id: string; updatedAt: number; scope: string; issuedAt: number };
+type CursorPayload = { v: 1; kind: "products" | "variants"; id: string; updatedAt: number | string; scope: string; issuedAt: number };
+
+type CategoryRow = { id: string; name: string; slug: string; parentId: string | null; sortOrder: number; active: number };
+type ProductRow = {
+  id: string; name: string; slug: string; category: string; subcategory: string; shortDescription: string; description: string;
+  sku: string; barcode: string; brand: string; modelCode: string; specs: string; image: string; images: string; updatedAt: string | number;
+  weight: number; dimensions: string; createdAt?: string;
+};
+type VariantRow = { id: string; sku: string; barcode: string; options: string; image: string; updatedAt: string | number };
+type SharedCatalogGlobals = typeof globalThis & { __stoksuzxSharedCatalogReadOnlyDb?: DatabaseSync; __stoksuzxSharedCatalogReadOnlyPath?: string };
+
+/** Dedicated SQLite handle for this API. It is never derived from the app's writable DATABASE_URL. */
+export function getSharedCatalogReadOnlyDatabase(): DatabaseSync {
+  const globals = globalThis as SharedCatalogGlobals;
+  const configuredPath = process.env.STOKSUZX_SHARED_CATALOG_DB_PATH;
+  if (!configuredPath || !isAbsolute(configuredPath)) throw new Error("catalog_unavailable");
+  let resolvedPath: string;
+  try {
+    resolvedPath = realpathSync(configuredPath);
+    if (!statSync(resolvedPath).isFile()) throw new Error("catalog_unavailable");
+  } catch {
+    throw new Error("catalog_unavailable");
+  }
+  if (globals.__stoksuzxSharedCatalogReadOnlyDb) {
+    if (globals.__stoksuzxSharedCatalogReadOnlyPath !== resolvedPath) throw new Error("catalog_unavailable");
+    return globals.__stoksuzxSharedCatalogReadOnlyDb;
+  }
+  try {
+    const database = new DatabaseSync(resolvedPath, { readOnly: true, timeout: 250, allowExtension: false });
+    database.exec("PRAGMA query_only = ON");
+    globals.__stoksuzxSharedCatalogReadOnlyPath = resolvedPath;
+    globals.__stoksuzxSharedCatalogReadOnlyDb = database;
+    return database;
+  } catch {
+    // No fallback to Prisma or a read-write SQLite handle if this open fails.
+    throw new Error("catalog_unavailable");
+  }
+}
+
+function requireIndexes(table: "Product" | "Variant", required: string[]): void {
+  const db = getSharedCatalogReadOnlyDatabase();
+  const indexes = new Set(db.prepare(`PRAGMA index_list("${table}")`).all().map((row) => String((row as { name: string }).name)));
+  if (required.some((name) => !indexes.has(name))) throw new Error("catalog_index_not_ready");
+}
+
+function dateFromSqlite(value: string | number): Date {
+  const parsed = new Date(value);
+  if (!Number.isFinite(parsed.getTime())) throw new Error("catalog_unavailable");
+  return parsed;
+}
+
+function placeholders(count: number): string {
+  if (count < 1) throw new Error("catalog_unavailable");
+  return Array.from({ length: count }, () => "?").join(", ");
+}
 
 function cursorSecret(): string {
   return process.env.STOKSUZX_CATALOG_SECRET ?? "";
@@ -34,14 +89,16 @@ function decodeCursor(token: string | null, kind: CursorPayload["kind"], scope: 
   try { payload = JSON.parse(Buffer.from(encoded, "base64url").toString("utf8")); } catch { throw new Error("invalid_cursor"); }
   if (!payload || typeof payload !== "object") throw new Error("invalid_cursor");
   const value = payload as Partial<CursorPayload>;
-  if (value.v !== 1 || value.kind !== kind || value.scope !== scope || typeof value.id !== "string" || !value.id || !Number.isSafeInteger(value.updatedAt) || !Number.isSafeInteger(value.issuedAt)) throw new Error("invalid_cursor");
+  const validUpdatedAt = Number.isSafeInteger(value.updatedAt) || (typeof value.updatedAt === "string" && Number.isFinite(Date.parse(value.updatedAt)));
+  if (value.v !== 1 || value.kind !== kind || value.scope !== scope || typeof value.id !== "string" || !value.id || !validUpdatedAt || !Number.isSafeInteger(value.issuedAt)) throw new Error("invalid_cursor");
   if (Date.now() - (value.issuedAt as number) > CURSOR_TTL_MS || Date.now() < (value.issuedAt as number) - 60_000) throw new Error("expired_cursor");
   if (parentId && value.scope !== scope) throw new Error("invalid_cursor");
   return value as CursorPayload;
 }
 
-function createCursor(kind: CursorPayload["kind"], id: string, updatedAt: Date, scope: string): string {
-  return encodeCursor({ v: 1, kind, id, updatedAt: updatedAt.getTime(), scope, issuedAt: Date.now() });
+function createCursor(kind: CursorPayload["kind"], id: string, updatedAt: string | number, scope: string): string {
+  // Preserve SQLite's storage type so indexed keyset comparisons remain type-correct.
+  return encodeCursor({ v: 1, kind, id, updatedAt, scope, issuedAt: Date.now() });
 }
 
 function normalizeSearch(raw: string | null): { text: string; fts: string } | null {
@@ -93,24 +150,23 @@ function safeMediaRef(value: string | null | undefined): string | null {
 }
 
 export async function getSharedCatalogHealth(): Promise<void> {
-  await prisma.$queryRaw<Array<{ ok: number }>>(Prisma.sql`SELECT 1 AS ok`);
+  getSharedCatalogReadOnlyDatabase().prepare("SELECT 1 AS ok").get();
 }
 
 export async function listSharedCatalogCategories(limitInput: string | null) {
   const limit = limitInput === null ? 200 : Number(limitInput);
   if (!Number.isInteger(limit) || limit < 1 || limit > 200) throw new Error("invalid_limit");
-  const rows = await prisma.category.findMany({
-    where: { active: true },
-    select: { id: true, name: true, slug: true, parentId: true },
-    orderBy: [{ parentId: "asc" }, { sortOrder: "asc" }, { id: "asc" }],
-    take: limit,
-  });
+  const rows = getSharedCatalogReadOnlyDatabase().prepare(`
+    SELECT id, name, slug, parentId, sortOrder, active
+    FROM Category WHERE active = 1
+    ORDER BY parentId ASC, sortOrder ASC, id ASC LIMIT ?
+  `).all(limit) as CategoryRow[];
   return rows.map((row) => ({ sourceCategoryId: row.id, name: row.name, slug: row.slug, parentSourceCategoryId: row.parentId }));
 }
 
 function sourceProductDto(product: {
   id: string; name: string; slug: string; category: string; subcategory: string; shortDescription: string; description: string;
-  sku: string; barcode: string; brand: string; modelCode: string; specs: string; image: string; images: string; updatedAt: Date;
+  sku: string; barcode: string; brand: string; modelCode: string; specs: string; image: string; images: string; updatedAt: Date | string | number;
   weight: number; dimensions: string; variantCount?: number;
 }, categories: Array<{ id: string; name: string; slug: string; parentId: string | null }>, includeDetails = true) {
   const category = categories.find((row) => row.name === product.category || row.slug === product.category || row.name === product.subcategory || row.slug === product.subcategory);
@@ -133,7 +189,7 @@ function sourceProductDto(product: {
     sku: product.sku.slice(0, 180) || null,
     barcode: product.barcode.slice(0, 180) || null,
     attributes,
-    sourceUpdatedAt: product.updatedAt.toISOString(),
+    sourceUpdatedAt: (product.updatedAt instanceof Date ? product.updatedAt : dateFromSqlite(product.updatedAt)).toISOString(),
     ...(typeof product.variantCount === "number" ? { variantCount: product.variantCount } : {}),
     coverMediaId: refs[0] ?? null,
     galleryMediaRefs: refs.slice(1, 12),
@@ -141,11 +197,6 @@ function sourceProductDto(product: {
     commercialStatus: "UNVERIFIED" as const,
   };
 }
-
-const productSelect = {
-  id: true, name: true, slug: true, category: true, subcategory: true, shortDescription: true, description: true,
-  sku: true, barcode: true, brand: true, modelCode: true, specs: true, image: true, images: true, weight: true, dimensions: true, updatedAt: true,
-} as const;
 
 export async function listSharedCatalogProducts(params: URLSearchParams) {
   const rawLimit = params.get("limit") ?? "25";
@@ -160,9 +211,13 @@ export async function listSharedCatalogProducts(params: URLSearchParams) {
   if (categoryId && (categoryId.length > 180 || !/^[A-Za-z0-9_-]+$/.test(categoryId))) throw new Error("invalid_category");
   const scope = createHash("sha256").update(`${filterScope(categoryId, query?.text ?? null)}\0${updatedSince?.toISOString() ?? ""}`).digest("hex").slice(0, 32);
   const cursor = decodeCursor(params.get("cursor"), "products", scope);
-  const activeCategories = categoryId ? await prisma.category.findMany({
-    where: { active: true }, select: { id: true, name: true, slug: true, parentId: true }, take: 200,
-  }) : null;
+  const db = getSharedCatalogReadOnlyDatabase();
+  if (categoryId) requireIndexes("Product", ["Product_category_updatedAt_id_idx", "Product_subcategory_updatedAt_id_idx"]);
+  else requireIndexes("Product", ["Product_updatedAt_id_idx"]);
+  const activeCategories = categoryId ? db.prepare(`
+    SELECT id, name, slug, parentId, sortOrder, active FROM Category WHERE active = 1
+    ORDER BY parentId ASC, sortOrder ASC, id ASC LIMIT 200
+  `).all() as CategoryRow[] : null;
   const category = activeCategories?.find((row) => row.id === categoryId || row.slug === categoryId) ?? null;
   if (categoryId && !category) return { items: [], nextCursor: null };
 
@@ -181,48 +236,56 @@ export async function listSharedCatalogProducts(params: URLSearchParams) {
   }
   const categoryNames = category && activeCategories ? activeCategories.filter((row) => categoryIds.has(row.id)).map((row) => row.name) : [];
 
-  const filters: Prisma.Sql[] = [Prisma.sql`1 = 1`];
+  const filters: string[] = ["1 = 1"];
+  const values: Array<string | number> = [];
   if (categoryNames.length) {
-    const names = Prisma.join(categoryNames);
-    filters.push(Prisma.sql`(p.category IN (${names}) OR p.subcategory IN (${names}))`);
+    filters.push(`(p.category IN (${placeholders(categoryNames.length)}) OR p.subcategory IN (${placeholders(categoryNames.length)}))`);
+    values.push(...categoryNames, ...categoryNames);
   }
-  if (updatedSince) filters.push(Prisma.sql`p.updatedAt >= ${updatedSince}`);
-  if (query) filters.push(Prisma.sql`SharedCatalogProductSearch MATCH ${query.fts}`);
-  if (cursor) filters.push(Prisma.sql`(p.updatedAt < ${cursor.updatedAt} OR (p.updatedAt = ${cursor.updatedAt} AND p.id > ${cursor.id}))`);
-  const join = query ? Prisma.sql`JOIN "SharedCatalogProductSearch" ON SharedCatalogProductSearch.productId = p.id` : Prisma.empty;
-  const ids = await prisma.$queryRaw<Array<{ id: string }>>(Prisma.sql`
-    SELECT p.id AS id FROM "Product" p ${join}
-    WHERE ${Prisma.join(filters, " AND ")}
+  if (updatedSince) { filters.push("p.updatedAt >= ?"); values.push(updatedSince.getTime()); }
+  if (query) { filters.push("SharedCatalogProductSearch MATCH ?"); values.push(query.fts); }
+  if (cursor) {
+    filters.push("(p.updatedAt < ? OR (p.updatedAt = ? AND p.id > ?))");
+    values.push(cursor.updatedAt, cursor.updatedAt, cursor.id);
+  }
+  const join = query ? `JOIN "SharedCatalogProductSearch" ON SharedCatalogProductSearch.productId = p.id` : "";
+  const ids = db.prepare(`
+    SELECT p.id AS id, p.updatedAt AS updatedAt FROM "Product" p ${join}
+    WHERE ${filters.join(" AND ")}
     ORDER BY p.updatedAt DESC, p.id ASC
-    LIMIT ${limit + 1}
-  `);
+    LIMIT ?
+  `).all(...values, limit + 1) as Array<{ id: string; updatedAt: string | number }>;
   const hasNext = ids.length > limit;
   const pageIds = ids.slice(0, limit).map((row) => row.id);
   if (!pageIds.length) return { items: [], nextCursor: null };
-  const [products, variantCounts, categories] = await Promise.all([
-    prisma.product.findMany({ where: { id: { in: pageIds } }, select: productSelect }),
-    prisma.variant.groupBy({ by: ["productId"], where: { productId: { in: pageIds }, active: true }, _count: { _all: true } }),
-    Promise.resolve(activeCategories ?? prisma.category.findMany({ where: { active: true }, select: { id: true, name: true, slug: true, parentId: true }, take: 200 })),
-  ]);
-  const counts = new Map(variantCounts.map((item) => [item.productId, item._count._all]));
+  const products = db.prepare(`SELECT id, name, slug, category, subcategory, shortDescription, description,
+    sku, barcode, brand, modelCode, specs, image, images, weight, dimensions, updatedAt
+    FROM Product WHERE id IN (${placeholders(pageIds.length)})`).all(...pageIds) as ProductRow[];
+  const variantCounts = db.prepare(`SELECT productId, COUNT(*) AS count FROM Variant
+    WHERE active = 1 AND productId IN (${placeholders(pageIds.length)}) GROUP BY productId`).all(...pageIds) as Array<{ productId: string; count: number }>;
+  const categories = activeCategories ?? db.prepare(`SELECT id, name, slug, parentId, sortOrder, active
+    FROM Category WHERE active = 1 ORDER BY parentId ASC, sortOrder ASC, id ASC LIMIT 200`).all() as CategoryRow[];
+  const counts = new Map(variantCounts.map((item) => [item.productId, Number(item.count)]));
   const byId = new Map(products.map((item) => [item.id, item]));
   const ordered = pageIds.flatMap((id) => {
     const item = byId.get(id);
     return item ? [sourceProductDto({ ...item, variantCount: counts.get(id) ?? 0 }, categories, false)] : [];
   });
-  const last = products.find((item) => item.id === pageIds.at(-1));
+  const last = ids[limit - 1];
   return { items: ordered, nextCursor: hasNext && last ? createCursor("products", last.id, last.updatedAt, scope) : null };
 }
 
 export async function getSharedCatalogProduct(productId: string) {
   if (!/^[A-Za-z0-9_-]{1,180}$/.test(productId)) return null;
-  const product = await prisma.product.findUnique({ where: { id: productId }, select: productSelect });
+  const db = getSharedCatalogReadOnlyDatabase();
+  const product = db.prepare(`SELECT id, name, slug, category, subcategory, shortDescription, description,
+    sku, barcode, brand, modelCode, specs, image, images, weight, dimensions, updatedAt
+    FROM Product WHERE id = ?`).get(productId) as ProductRow | undefined;
   if (!product) return null;
-  const [count, categories] = await Promise.all([
-    prisma.variant.count({ where: { productId, active: true } }),
-    prisma.category.findMany({ where: { active: true }, select: { id: true, name: true, slug: true, parentId: true }, take: 200 }),
-  ]);
-  return sourceProductDto({ ...product, variantCount: count }, categories);
+  const count = db.prepare("SELECT COUNT(*) AS count FROM Variant WHERE productId = ? AND active = 1").get(productId) as { count: number };
+  const categories = db.prepare(`SELECT id, name, slug, parentId, sortOrder, active FROM Category
+    WHERE active = 1 ORDER BY parentId ASC, sortOrder ASC, id ASC LIMIT 200`).all() as CategoryRow[];
+  return sourceProductDto({ ...product, variantCount: Number(count.count) }, categories);
 }
 
 function normalizeVariantOptions(value: string): Record<string, string> {
@@ -240,19 +303,21 @@ function normalizeVariantOptions(value: string): Record<string, string> {
 
 export async function listSharedCatalogVariants(productId: string, params: URLSearchParams) {
   if (!/^[A-Za-z0-9_-]{1,180}$/.test(productId)) return null;
-  const product = await prisma.product.findUnique({ where: { id: productId }, select: { id: true } });
+  const db = getSharedCatalogReadOnlyDatabase();
+  const product = db.prepare("SELECT id FROM Product WHERE id = ?").get(productId) as { id: string } | undefined;
   if (!product) return null;
   const rawLimit = params.get("limit") ?? "25";
   const limit = Number(rawLimit);
   if (!Number.isInteger(limit) || limit < 1 || limit > MAX_PAGE_SIZE) throw new Error("invalid_limit");
+  requireIndexes("Variant", ["Variant_productId_updatedAt_id_idx"]);
   const scope = createHash("sha256").update(productId).digest("hex").slice(0, 32);
   const cursor = decodeCursor(params.get("cursor"), "variants", scope, productId);
-  const rows = await prisma.variant.findMany({
-    where: { productId, active: true, ...(cursor ? { OR: [{ updatedAt: { lt: new Date(cursor.updatedAt) } }, { updatedAt: new Date(cursor.updatedAt), id: { gt: cursor.id } }] } : {}) },
-    select: { id: true, sku: true, barcode: true, options: true, image: true, updatedAt: true },
-    orderBy: [{ updatedAt: "desc" }, { id: "asc" }],
-    take: limit + 1,
-  });
+  const values: Array<string | number> = [productId];
+  const afterCursor = cursor ? "AND (updatedAt < ? OR (updatedAt = ? AND id > ?))" : "";
+  if (cursor) values.push(cursor.updatedAt, cursor.updatedAt, cursor.id);
+  const rows = db.prepare(`SELECT id, sku, barcode, options, image, updatedAt FROM Variant
+    WHERE productId = ? AND active = 1 ${afterCursor}
+    ORDER BY updatedAt DESC, id ASC LIMIT ?`).all(...values, limit + 1) as VariantRow[];
   const hasNext = rows.length > limit;
   const page = rows.slice(0, limit);
   return {
@@ -262,7 +327,7 @@ export async function listSharedCatalogVariants(productId: string, params: URLSe
       sku: row.sku.slice(0, 180) || null,
       barcode: row.barcode.slice(0, 180) || null,
       options: normalizeVariantOptions(row.options),
-      sourceUpdatedAt: row.updatedAt.toISOString(),
+      sourceUpdatedAt: dateFromSqlite(row.updatedAt).toISOString(),
       commercialStatus: "UNVERIFIED" as const,
       mediaRef: safeMediaRef(row.image),
       // Variant price, stock and cost fields are intentionally omitted until their meaning is verified.
@@ -272,8 +337,16 @@ export async function listSharedCatalogVariants(productId: string, params: URLSe
 }
 
 export async function assertSharedCatalogSearchReady(): Promise<void> {
-  const state = await prisma.sharedCatalogIndexState.findUnique({ where: { id: "products" }, select: { completed: true } });
-  if (!state?.completed) throw new Error("catalog_index_not_ready");
+  const db = getSharedCatalogReadOnlyDatabase();
+  let state: { completed: number } | undefined;
+  try {
+    state = db.prepare("SELECT completed FROM SharedCatalogIndexState WHERE id = ?").get("products") as { completed: number } | undefined;
+    // Prepare the MATCH table only after confirming the migration exists.
+    db.prepare('SELECT rowid FROM "SharedCatalogProductSearch" WHERE "SharedCatalogProductSearch" MATCH ? LIMIT 1').get('"readinessprobe"');
+  } catch {
+    throw new Error("catalog_index_not_ready");
+  }
+  if (!state || Number(state.completed) !== 1) throw new Error("catalog_index_not_ready");
 }
 
 export const sharedCatalogLimits = { maxPageSize: MAX_PAGE_SIZE, maxQueryLength: MAX_QUERY_LENGTH, maxQueryTokens: MAX_QUERY_TOKENS } as const;

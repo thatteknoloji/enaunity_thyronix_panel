@@ -3,6 +3,7 @@ import { getSharedCatalogProduct } from "@/lib/stoksuzx-shared-catalog";
 import { withSharedCatalogAccess } from "../../_lib";
 
 export const dynamic = "force-dynamic";
+export const runtime = "nodejs";
 
 export async function GET(request: Request, context: { params: Promise<{ id: string }> }) {
   return withSharedCatalogAccess(request, async () => {
