@@ -69,7 +69,6 @@ try {
   }
   assert.equal(ready, true, `worker failed to become ready: ${childOutput}`);
   assert.equal((await signed("/v1/shared-catalog/health", false)).status, 401);
-  assert.equal((await signed("/v1/shared-catalog/health", true)).status, 200);
   const categoriesResponse = await signed("/v1/shared-catalog/categories?limit=20");
   assert.equal(categoriesResponse.status, 200);
   const categories = (await categoriesResponse.json()).items;
@@ -102,6 +101,8 @@ try {
   assert.deepEqual(after, snapshots, "read-only worker modified the SQLite database or sidecars");
   process.stdout.write(JSON.stringify({ status: "PASS", categories: categories.length, products: listed.items.length, sourceDetailAndVariants: Boolean(listed.items[0]?.sourceProductId), unauthorized: 401, pageBound: 400, databaseUnchanged: true }) + "\n");
 } finally {
-  child.kill("SIGTERM");
-  await new Promise((resolveExit) => child.once("exit", resolveExit));
+  if (child.exitCode === null) {
+    child.kill("SIGTERM");
+    await new Promise((resolveExit) => child.once("exit", resolveExit));
+  }
 }

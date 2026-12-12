@@ -97,7 +97,7 @@ async function respond(request: IncomingMessage, response: ServerResponse): Prom
 
 const server = createServer((request, response) => {
   response.setTimeout(REQUEST_TIMEOUT_MS, () => response.destroy());
-  void respond(request, response);
+  void respond(request, response).catch(() => response.destroy());
 });
 server.headersTimeout = REQUEST_TIMEOUT_MS;
 server.requestTimeout = REQUEST_TIMEOUT_MS;
